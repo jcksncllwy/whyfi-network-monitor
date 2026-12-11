@@ -20,7 +20,9 @@ PROFILE_GEO_MATCH_METERS = 250.0
 
 def connect(path: Path) -> sqlite3.Connection:
     path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(path)
+    # 30 s lock wait (default is 5 s): the daily compaction job holds short write
+    # transactions, and a 5 s wait crashed the monitor once during the first run.
+    conn = sqlite3.connect(path, timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
