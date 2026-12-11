@@ -357,6 +357,69 @@ class ReaderTests(CompactTestCase):
         self.assertEqual(len(raw), 1)  # clamped: the kept failure isn't mixed into raw stats
 
 
+class RederiveTests(CompactTestCase):
+    def test_rederive_restores_spikes_and_drops_p95_only_rows(self) -> None:
+        import shutil
+        import whyfi_rederive
+        # Hour 1: spikes over 5% of the bucket. p95 kept only 120/130; the spike rule keeps all four.
+        spikes = self.add_pings(OLD_HOUR, [12.0] * 30 + [100.0, 110.0, 120.0, 130.0])
+        # Hour 2: quiet-hour tail. p95 kept 60; the spike rule doesn't.
+        quiet = self.add_pings(OLD_HOUR + dt.timedelta(hours=1), [10.0 + (i % 5) for i in range(39)] + [60.0])
+        failed = self.add(stamp(OLD_HOUR, 900), "ping", "8.8.8.8", ok=False, detail="timeout")
+        self.add_pings(RECENT, [11.0])
+        self.conn.close()
+        backup = Path(self.tmp.name) / "backup.sqlite"
+        shutil.copy(self.path, backup)
+        self.conn = wc.open_db(self.path)
+
+        old_rules = dataclasses.replace(wc.DEFAULT_RULES, keep_latency_spikes=False, keep_above_p95=True)
+        self.compact(rules=old_rules)
+        self.assertEqual(self.surviving() & set(spikes + quiet + [failed]), {spikes[-2], spikes[-1], quiet[-1], failed})
+        watermark = float(self.conn.execute(
+            "SELECT value FROM metadata WHERE key = ?", (wc.WATERMARK_KEY,)).fetchone()[0])
+
+        derived = wc.open_db(backup)
+        wc.compact(derived, until_epoch=watermark)
+        derived.close()
+
+        dry = whyfi_rederive.rederive(self.conn, backup, dry_run=True)
+        self.assertEqual((dry["restored"], dry["dropped"]), (2, 1))
+        self.assertIn(quiet[-1], self.surviving())  # dry run changed nothing
+
+        stats = whyfi_rederive.rederive(self.conn, backup)
+        self.assertEqual((stats["restored"], stats["dropped"]), (2, 1))
+        self.assertEqual(self.surviving() & set(spikes + quiet + [failed]), set(spikes[-4:]) | {failed})
+        self.assertEqual(self.reasons(spikes[-4]), {"latency_spike"})
+        self.assertEqual(self.conn.execute(
+            "SELECT COUNT(*) FROM sample_details WHERE sample_id = ?", (spikes[-4],)).fetchone()[0], 0)  # "ok" has no k=v
+        self.assertEqual(self.reasons(quiet[-1]), set())
+        counts = dict(self.conn.execute(
+            "SELECT hour_epoch, anomaly_count FROM sample_rollups_hourly WHERE probe='ping' AND target='1.1.1.1'").fetchall())
+        self.assertEqual(counts[int(OLD_HOUR.timestamp())], 4)
+        self.assertEqual(counts[int(OLD_HOUR.timestamp()) + 3600], 0)
+
+    def test_rederive_refuses_when_rollup_stats_differ(self) -> None:
+        import shutil
+        import whyfi_rederive
+        self.add_pings(OLD_HOUR, [10.0, 20.0])
+        self.conn.close()
+        backup = Path(self.tmp.name) / "backup.sqlite"
+        shutil.copy(self.path, backup)
+        self.conn = wc.open_db(self.path)
+        self.compact()
+        watermark = float(self.conn.execute("SELECT value FROM metadata WHERE key = ?", (wc.WATERMARK_KEY,)).fetchone()[0])
+        derived = wc.open_db(backup)
+        derived.execute("INSERT INTO samples(timestamp, timestamp_epoch, cycle, probe, target, ok, latency_ms, detail)"
+                        " VALUES (?, ?, 999, 'ping', '1.1.1.1', 1, 15.0, 'extra')",
+                        (stamp(OLD_HOUR, 30), OLD_HOUR.timestamp() + 30))
+        wc.compact(derived, until_epoch=watermark)
+        derived.close()
+        before = self.surviving()
+        with self.assertRaises(whyfi_rederive.RederiveError):
+            whyfi_rederive.rederive(self.conn, backup)
+        self.assertEqual(self.surviving(), before)
+
+
 class CliTests(CompactTestCase):
     def test_main_runs_and_vacuums(self) -> None:
         # Real "now" is used by the CLI, so use data far in the past.
