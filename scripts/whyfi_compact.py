@@ -434,6 +434,7 @@ def compact(
         _compact_hour(conn, hour, carry, rules, stats, dry_run)
         stats.hours_processed += 1
         hour += HOUR
+        stats.watermark_end = hour
         if log and stats.hours_processed % 168 == 0:
             log(f"progress through {iso_hour(hour)}: {stats.summary()}")
     stats.watermark_end = hour
