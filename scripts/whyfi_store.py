@@ -15,6 +15,9 @@ from typing import Iterable
 CSV_FIELDS = ["timestamp", "cycle", "probe", "target", "ok", "latency_ms", "detail"]
 DETAIL_ITEM_RE = re.compile(r"([^=,]+)=([^,]*)")
 SCHEMA_VERSION = 2
+# Set by scripts/whyfi_compact.py: samples before this epoch have been rolled up
+# into sample_rollups_hourly, and only anomalous raw rows survive there.
+COMPACTED_THROUGH_KEY = "compacted_through_epoch"
 PROFILE_GEO_MATCH_METERS = 250.0
 
 
@@ -193,11 +196,80 @@ def insert_row(
     return 1
 
 
-def rows_for_window(conn: sqlite3.Connection, hours: float, network_id: int | None = None) -> list[dict[str, str]]:
+def compacted_through(conn: sqlite3.Connection) -> float | None:
+    """Epoch before which raw samples are sparse (anomalies only), or None."""
+    row = conn.execute("SELECT value FROM metadata WHERE key = ?", (COMPACTED_THROUGH_KEY,)).fetchone()
+    if not row:
+        return None
+    try:
+        return float(row[0])
+    except (TypeError, ValueError):
+        return None
+
+
+def raw_window_start(conn: sqlite3.Connection, hours: float | None, network_id: int | None = None) -> float | None:
+    """Start epoch for a raw-sample window, clamped to the compaction watermark.
+
+    Raw rows before the watermark are only the kept anomalies, so statistics over
+    them would be badly skewed. Older periods come from rollups_for_window().
+    """
+    watermark = compacted_through(conn)
+    if hours is None:
+        return watermark
     latest = latest_epoch(conn, network_id)
     if latest is None:
-        return []
+        return None
     cutoff = latest - hours * 3600
+    return max(cutoff, watermark) if watermark is not None else cutoff
+
+
+def rollups_for_window(
+    conn: sqlite3.Connection,
+    hours: float | None,
+    network_id: int | None = None,
+) -> list[dict[str, object]]:
+    """Hourly rollups for the part of a window before the compaction watermark.
+
+    With hours=None this returns all rollups. It returns [] when nothing has been
+    compacted yet.
+    """
+    watermark = compacted_through(conn)
+    if watermark is None:
+        return []
+    exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sample_rollups_hourly'"
+    ).fetchone()
+    if not exists:
+        return []
+    clauses = ["hour_epoch < ?"]
+    params: list[object] = [watermark]
+    if hours is not None:
+        latest = latest_epoch(conn, network_id)
+        if latest is None:
+            return []
+        clauses.append("hour_epoch + 3600 > ?")
+        params.append(latest - hours * 3600)
+    if network_id:
+        clauses.append("network_id = ?")
+        params.append(network_id)
+    cursor = conn.execute(
+        f"""
+        SELECT hour_epoch, hour_start, network_id, probe, target, sample_count, ok_count, failure_count,
+               anomaly_count, latency_count, latency_min, latency_max, latency_avg, latency_p50, latency_p95
+        FROM sample_rollups_hourly
+        WHERE {' AND '.join(clauses)}
+        ORDER BY hour_epoch, probe, target
+        """,
+        params,
+    )
+    return [dict(row) for row in cursor]
+
+
+def rows_for_window(conn: sqlite3.Connection, hours: float, network_id: int | None = None) -> list[dict[str, str]]:
+    """Raw samples in the latest ``hours``, clamped to the compaction watermark."""
+    cutoff = raw_window_start(conn, hours, network_id)
+    if cutoff is None:
+        return []
     network_clause = "AND network_id = ?" if network_id else ""
     params: list[object] = [cutoff]
     if network_id:

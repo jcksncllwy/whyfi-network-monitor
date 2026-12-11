@@ -87,13 +87,17 @@ without losing the interesting rows:
 - Anomalous raw rows are kept forever with their details. Each one's reasons are
   in `sample_anomalies`. The rules are in `AnomalyRules` / `anomaly_reasons()`:
   failures, error words in the detail, latency over a per-probe threshold or above
-  its hourly bucket's p95, packet loss, HTTP 4xx/5xx, interface errors, weak RSSI,
+  `max(3 x p50, p50 + 50 ms)` of its hourly bucket (median spike rule, buckets of
+  20+ samples; p95 is opt-in with `--p95`), packet loss, HTTP 4xx/5xx, interface errors, weak RSSI,
   monitor stalls, Wi-Fi/DNS/gateway/IP state changes, network changes, and
   `manual_event` notes.
 - Everything else in a compacted hour is deleted. Each hour is its own transaction,
   and row counts are checked before it commits. A `compacted_through_epoch`
   watermark in `metadata` keeps reruns from double-counting. Rows imported later
   with timestamps behind the watermark are never compacted.
+- Readers clamp raw rows to the watermark: `whyfi_store.rows_for_window` and
+  `summarize_whyfi.py`. Older periods come from `whyfi_store.rollups_for_window`.
+  `summarize_whyfi.py` prints a separate rollup section for them.
 
 Install the daily job (04:20; if the Mac was asleep, it runs on wake):
 
@@ -110,8 +114,10 @@ scripts/whyfi_compact.py --sqlite data/whyfi.sqlite --vacuum    # compact, then 
 ```
 
 Compaction frees pages inside the file. New samples reuse them, so the file stops
-growing, but it only gets smaller after a `VACUUM`. VACUUM locks the database, so
-stop the monitor first (`launchctl bootout gui/$(id -u)/local.whyfi.monitor`). Tests:
+growing, but it only gets smaller after a `VACUUM`. The daily job never runs VACUUM.
+VACUUM holds the write lock longer than the monitor's 30 s wait, so stop the monitor
+before running it by hand (`launchctl bootout gui/$(id -u)/local.whyfi.monitor`, then
+bootstrap it again). Tests:
 `python3 -m unittest discover -s tests`.
 
 ## Reading Results
