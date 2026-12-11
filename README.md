@@ -73,6 +73,47 @@ Stop and remove the LaunchAgent:
 scripts/uninstall_launch_agent.sh
 ```
 
+## Data Retention (Rolling Compaction)
+
+At the default probe intervals the monitor writes about 75k samples and 265k
+detail rows a day, roughly 50 MB/day. `scripts/whyfi_compact.py` keeps that bounded
+without losing the interesting rows:
+
+- Raw samples and details from the last 14 days are untouched. That covers the
+  dashboard's longest window, 168 h.
+- Older samples roll up, one hour at a time, into `sample_rollups_hourly`, per hour,
+  probe, target and network: sample/ok/failure/anomaly counts and latency
+  min/max/avg/p50/p95.
+- Anomalous raw rows are kept forever with their details. Each one's reasons are
+  in `sample_anomalies`. The rules are in `AnomalyRules` / `anomaly_reasons()`:
+  failures, error words in the detail, latency over a per-probe threshold or above
+  its hourly bucket's p95, packet loss, HTTP 4xx/5xx, interface errors, weak RSSI,
+  monitor stalls, Wi-Fi/DNS/gateway/IP state changes, network changes, and
+  `manual_event` notes.
+- Everything else in a compacted hour is deleted. Each hour is its own transaction,
+  and row counts are checked before it commits. A `compacted_through_epoch`
+  watermark in `metadata` keeps reruns from double-counting. Rows imported later
+  with timestamps behind the watermark are never compacted.
+
+Install the daily job (04:20; if the Mac was asleep, it runs on wake):
+
+```sh
+scripts/install_compact_launch_agent.sh
+```
+
+Manual runs:
+
+```sh
+scripts/whyfi_compact.py --sqlite data/whyfi.sqlite --dry-run   # classify + verify, then roll back
+scripts/whyfi_compact.py --sqlite data/whyfi.sqlite             # compact
+scripts/whyfi_compact.py --sqlite data/whyfi.sqlite --vacuum    # compact, then shrink the file
+```
+
+Compaction frees pages inside the file. New samples reuse them, so the file stops
+growing, but it only gets smaller after a `VACUUM`. VACUUM locks the database, so
+stop the monitor first (`launchctl bootout gui/$(id -u)/local.whyfi.monitor`). Tests:
+`python3 -m unittest discover -s tests`.
+
 ## Reading Results
 
 Summarize a completed or in-progress run with:
