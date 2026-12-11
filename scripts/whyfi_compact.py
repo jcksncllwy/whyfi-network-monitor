@@ -45,7 +45,7 @@ import whyfi_store  # noqa: E402
 
 
 HOUR = 3600
-WATERMARK_KEY = "compacted_through_epoch"
+WATERMARK_KEY = whyfi_store.COMPACTED_THROUGH_KEY
 DEFAULT_RAW_DAYS = 14.0
 
 
@@ -78,11 +78,22 @@ class AnomalyRules:
     )
     default_latency_threshold_ms: float | None = 2000.0
 
-    # Relative tail: latency above the p95 of its own hourly rollup bucket
-    # (times a multiplier). The rollup keeps the shape of the bulk, and these
-    # rows keep the tail. Buckets smaller than p95_min_samples are skipped
-    # because their p95 means little.
-    keep_above_p95: bool = True
+    # The absolute thresholds above always apply. They catch hours that are bad
+    # throughout, which no relative rule can.
+
+    # Spikes relative to the bucket median: keep if
+    #   latency > max(p50 * spike_over_p50_multiplier, p50 + spike_min_delta_ms)
+    # The median isn't moved by the tail, so this still catches spikes when they
+    # are more than 5% of an hour, and keeps nothing in a quiet hour. Buckets
+    # smaller than spike_min_samples use only the absolute threshold.
+    keep_latency_spikes: bool = True
+    spike_over_p50_multiplier: float = 3.0
+    spike_min_delta_ms: float = 50.0
+    spike_min_samples: int = 20
+
+    # Opt-in (--p95): latency above its bucket's p95. Off by default because it
+    # keeps about 5% of every bucket by construction, anomalous or not.
+    keep_above_p95: bool = False
     p95_multiplier: float = 1.0
     p95_min_samples: int = 20
 
@@ -113,7 +124,9 @@ class AnomalyRules:
     keep_state_changes: bool = True
     state_identity_keys: dict[str, tuple[str, ...]] = dataclasses.field(
         default_factory=lambda: {
-            "wifi_association": ("ssid", "bssid", "channel", "phy", "interface"),
+            # The monitor emits no ssid key in wifi_association rows, so roams are
+            # identified by BSSID/channel/PHY/interface.
+            "wifi_association": ("bssid", "channel", "phy", "interface"),
         }
     )
 
@@ -142,7 +155,9 @@ DEFAULT_RULES = AnomalyRules()
 class SampleContext:
     """What anomaly_reasons needs beyond the row itself."""
 
-    # p95 of the row's hourly rollup bucket, or None if too small or no latency.
+    # p50/p95 of the row's hourly rollup bucket, or None if the bucket is
+    # smaller than the rule's minimum or has no latencies.
+    bucket_p50: float | None = None
     bucket_p95: float | None = None
     # Identity of the previous state row for this target (None = unknown or first).
     previous_state_identity: str | None = None
@@ -191,6 +206,10 @@ def anomaly_reasons(
         threshold = rules.latency_threshold_for(probe)
         if threshold is not None and latency > threshold:
             reasons.append("latency_threshold")
+        if rules.keep_latency_spikes and context.bucket_p50 is not None:
+            p50 = context.bucket_p50
+            if latency > max(p50 * rules.spike_over_p50_multiplier, p50 + rules.spike_min_delta_ms):
+                reasons.append("latency_spike")
         if (
             rules.keep_above_p95
             and context.bucket_p95 is not None
@@ -396,15 +415,24 @@ def compact(
     dry_run: bool = False,
     max_hours: int | None = None,
     log: Callable[[str], None] | None = None,
+    until_epoch: float | None = None,
 ) -> CompactionStats:
-    """Roll up and prune every whole hour older than ``raw_days`` that has not been compacted yet."""
+    """Roll up and prune every whole hour older than ``raw_days`` that has not been compacted yet.
+
+    ``until_epoch`` overrides the cutoff, floored to the hour; it is used to
+    re-derive a region against a backup.
+
+    Note: this sets ``conn.row_factory = sqlite3.Row`` and ``conn.isolation_level
+    = None`` (autocommit; transactions are explicit, one per hour) on the
+    caller's connection, and commits any transaction already open.
+    """
     conn.row_factory = sqlite3.Row
     if conn.in_transaction:
         conn.commit()
-    conn.isolation_level = None  # transactions are explicit, one per hour
+    conn.isolation_level = None
     ensure_schema(conn)
     now = time.time() if now is None else now
-    cutoff = floor_hour(now - raw_days * 86400)
+    cutoff = floor_hour(until_epoch) if until_epoch is not None else floor_hour(now - raw_days * 86400)
 
     start = _read_watermark(conn)
     if start is None:
@@ -431,7 +459,13 @@ def compact(
             break
         if next_row[0] >= hour + HOUR:
             hour = floor_hour(next_row[0])
-        _compact_hour(conn, hour, carry, rules, stats, dry_run)
+        try:
+            _compact_hour(conn, hour, carry, rules, stats, dry_run)
+        except sqlite3.IntegrityError as exc:
+            raise CompactionError(
+                f"rollup rows already exist for hour {iso_hour(hour)} ({exc}); "
+                f"the {WATERMARK_KEY} watermark may have been lost or rewound"
+            ) from exc
         stats.hours_processed += 1
         hour += HOUR
         stats.watermark_end = hour
@@ -481,6 +515,10 @@ def _compact_hour(
             key: sorted(float(r["latency_ms"]) for r in members if r["latency_ms"] is not None)
             for key, members in buckets.items()
         }
+        bucket_p50 = {
+            key: (percentile(values, 0.50) if len(values) >= rules.spike_min_samples else None)
+            for key, values in bucket_latencies.items()
+        }
         bucket_p95 = {
             key: (percentile(values, 0.95) if len(values) >= rules.p95_min_samples else None)
             for key, values in bucket_latencies.items()
@@ -491,6 +529,7 @@ def _compact_hour(
         for row in rows:
             key = (row["probe"], row["target"], row["network_id"])
             context = SampleContext(
+                bucket_p50=bucket_p50[key],
                 bucket_p95=bucket_p95[key],
                 previous_state_identity=(
                     carry.previous_state(row["target"], hour) if row["probe"] == "state" else None
@@ -621,15 +660,17 @@ def main(argv: Iterable[str] | None = None) -> int:
     parser.add_argument("--raw-days", type=float, default=DEFAULT_RAW_DAYS, help="keep raw rows this recent (default 14)")
     parser.add_argument("--dry-run", action="store_true", help="classify and verify, then roll back")
     parser.add_argument("--max-hours", type=int, default=None, help="stop after this many hours")
-    parser.add_argument("--vacuum", action="store_true", help="VACUUM afterwards (needs free space about the size of the live data)")
-    parser.add_argument("--no-p95", action="store_true", help="do not keep rows just for being above their bucket p95")
+    parser.add_argument("--vacuum", action="store_true",
+                        help="VACUUM afterwards. Stop the monitor first: VACUUM holds the write lock longer than its 30 s wait")
+    parser.add_argument("--p95", action="store_true", help="also keep rows above their bucket p95 (opt-in; keeps ~5%% of every bucket)")
+    parser.add_argument("--until-epoch", type=float, default=None, help="compact only hours before this epoch (overrides --raw-days)")
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     if not args.sqlite.exists():
         print(f"no database at {args.sqlite}", file=sys.stderr)
         return 1
 
-    rules = dataclasses.replace(DEFAULT_RULES, keep_above_p95=not args.no_p95)
+    rules = dataclasses.replace(DEFAULT_RULES, keep_above_p95=args.p95)
     stamp = lambda: dt.datetime.now().astimezone().isoformat(timespec="seconds")  # noqa: E731
     conn = open_db(args.sqlite)
     began = time.time()
@@ -640,6 +681,7 @@ def main(argv: Iterable[str] | None = None) -> int:
             rules=rules,
             dry_run=args.dry_run,
             max_hours=args.max_hours,
+            until_epoch=args.until_epoch,
             log=lambda message: print(f"{stamp()} {message}", flush=True),
         )
     except CompactionError as exc:

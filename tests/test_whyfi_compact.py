@@ -147,7 +147,7 @@ class RollupTests(CompactTestCase):
             " ok_count, failure_count, anomaly_count, latency_count) VALUES (?, '', 1, 'ping', '1.1.1.1', 1, 1, 0, 0, 0)",
             (int(OLD_HOUR.timestamp()),),
         )
-        with self.assertRaises(sqlite3.IntegrityError):
+        with self.assertRaises(wc.CompactionError):
             self.compact()
         self.assertEqual(self.surviving(), set(ids))
         self.assertFalse(self.conn.in_transaction)
@@ -185,23 +185,57 @@ class AnomalyTests(CompactTestCase):
         self.assertEqual(rules.latency_threshold_for("ping_burst"), rules.latency_threshold_ms["ping_burst"])
         self.assertEqual(rules.latency_threshold_for("mystery"), rules.default_latency_threshold_ms)
 
-    def test_above_bucket_p95_is_kept(self) -> None:
-        latencies = [10.0 + (i % 5) for i in range(39)] + [60.0]  # 60 is the tail, under the 150 ms threshold
+    def test_median_spike_is_kept(self) -> None:
+        # p50 = 12; bar = max(3 * 12, 12 + 50) = 62. 100 ms is a spike under the 150 ms threshold.
+        latencies = [10.0 + (i % 5) for i in range(39)] + [100.0]
         ids = self.add_pings(OLD_HOUR, latencies)
         self.compact()
         self.assertEqual(self.surviving(), {ids[-1]})
-        self.assertEqual(self.reasons(ids[-1]), {"latency_above_p95"})
+        self.assertEqual(self.reasons(ids[-1]), {"latency_spike"})
 
-    def test_p95_rule_can_be_disabled(self) -> None:
+    def test_quiet_hour_tail_is_not_kept_by_default(self) -> None:
+        # The old p95 rule kept 60 here (above p95 = 14). It isn't an anomaly: 60 < 62.
         latencies = [10.0 + (i % 5) for i in range(39)] + [60.0]
         self.add_pings(OLD_HOUR, latencies)
-        self.compact(rules=dataclasses.replace(wc.DEFAULT_RULES, keep_above_p95=False))
-        self.assertEqual(self.surviving(), set())
-
-    def test_p95_needs_min_samples(self) -> None:
-        self.add_pings(OLD_HOUR, [10.0, 11.0, 60.0])
         self.compact()
         self.assertEqual(self.surviving(), set())
+
+    def test_spikes_over_five_percent_are_all_kept(self) -> None:
+        # 4 of 34 rows (12%) spike. They inflate p95 but not the median.
+        latencies = [12.0] * 30 + [100.0, 110.0, 120.0, 130.0]
+        ids = self.add_pings(OLD_HOUR, latencies)
+        self.compact()
+        self.assertEqual(self.surviving(), set(ids[-4:]))
+        p95_only = dataclasses.replace(wc.DEFAULT_RULES, keep_latency_spikes=False, keep_above_p95=True)
+        row = {"probe": "ping", "target": "t", "ok": 1, "latency_ms": 100.0, "detail": "", "network_id": 1}
+        context = wc.SampleContext(bucket_p95=wc.percentile(sorted(latencies), 0.95))
+        self.assertEqual(wc.anomaly_reasons(row, context, p95_only), [])  # what the p95 rule would have missed
+
+    def test_whole_bad_hour_is_kept_by_absolute_threshold(self) -> None:
+        ids = self.add_pings(OLD_HOUR, [200.0 + (i % 3) for i in range(30)])
+        self.compact()
+        self.assertEqual(self.surviving(), set(ids))
+        self.assertTrue(all(self.reasons(i) == {"latency_threshold"} for i in ids))
+
+    def test_spike_rule_needs_min_samples(self) -> None:
+        self.add_pings(OLD_HOUR, [10.0, 11.0, 100.0])  # under 20 samples: only the 150 ms threshold applies
+        self.compact()
+        self.assertEqual(self.surviving(), set())
+
+    def test_p95_rule_is_opt_in(self) -> None:
+        latencies = [10.0 + (i % 5) for i in range(39)] + [60.0]
+        ids = self.add_pings(OLD_HOUR, latencies)
+        self.compact(rules=dataclasses.replace(wc.DEFAULT_RULES, keep_above_p95=True))
+        self.assertEqual(self.surviving(), {ids[-1]})
+        self.assertEqual(self.reasons(ids[-1]), {"latency_above_p95"})
+
+    def test_until_epoch_limits_region(self) -> None:
+        first = self.add_pings(OLD_HOUR, [10.0])
+        second = self.add_pings(OLD_HOUR + dt.timedelta(hours=2), [10.0])
+        stats = self.compact(until_epoch=OLD_HOUR.timestamp() + 3600)
+        self.assertEqual(stats.samples_read, 1)
+        self.assertEqual(self.surviving(), set(second))
+        self.assertNotIn(first[0], self.surviving())
 
     def test_packet_loss(self) -> None:
         clean = self.add(stamp(OLD_HOUR, 0), "ping_burst", "1.1.1.1", latency=15.0, detail="loss_pct=0.0")
@@ -275,6 +309,52 @@ class AnomalyTests(CompactTestCase):
         self.assertEqual(wc.anomaly_reasons(row, wc.SampleContext()), ["latency_threshold"])
         relaxed = dataclasses.replace(wc.DEFAULT_RULES, latency_threshold_ms={"ping": 500.0})
         self.assertEqual(wc.anomaly_reasons(row, wc.SampleContext(), relaxed), [])
+
+
+class ReaderTests(CompactTestCase):
+    def test_rows_for_window_is_clamped_to_watermark(self) -> None:
+        self.add_pings(OLD_HOUR, [10.0] * 3)
+        kept = self.add(stamp(OLD_HOUR, 60), "ping", "1.1.1.1", ok=False, detail="timeout")
+        recent = self.add_pings(RECENT, [11.0, 12.0])
+        self.compact()
+        self.assertIn(kept, self.surviving())  # the anomaly survives in samples...
+        rows = whyfi_store.rows_for_window(self.conn, hours=24 * 60)
+        self.assertEqual(len(rows), len(recent))  # ...but raw readers don't see it
+        self.assertTrue(all(r["timestamp"].startswith("2026-11-30") for r in rows))
+
+    def test_rows_for_window_unchanged_without_compaction(self) -> None:
+        self.add_pings(OLD_HOUR, [10.0])
+        self.add_pings(RECENT, [11.0])
+        self.assertEqual(len(whyfi_store.rows_for_window(self.conn, hours=24 * 60)), 2)
+        self.assertEqual(whyfi_store.rollups_for_window(self.conn, 24 * 60), [])
+
+    def test_rollups_for_window(self) -> None:
+        self.add_pings(OLD_HOUR, [10.0, 20.0])
+        self.add_pings(OLD_HOUR + dt.timedelta(days=2), [30.0])
+        self.add_pings(RECENT, [11.0])
+        self.compact()
+        all_rollups = whyfi_store.rollups_for_window(self.conn, None)
+        self.assertEqual([r["sample_count"] for r in all_rollups], [2, 1])
+        latest = RECENT.timestamp()
+        hours = (latest - (OLD_HOUR + dt.timedelta(days=1)).timestamp()) / 3600
+        recent_rollups = whyfi_store.rollups_for_window(self.conn, hours)
+        self.assertEqual([r["sample_count"] for r in recent_rollups], [1])
+        self.assertEqual(whyfi_store.rollups_for_window(self.conn, None, network_id=99), [])
+
+    def test_summarize_rollups(self) -> None:
+        import summarize_whyfi
+        self.add_pings(OLD_HOUR, [10.0, 20.0])
+        self.add(stamp(OLD_HOUR, 60), "ping", "1.1.1.1", ok=False, detail="timeout")
+        self.add_pings(OLD_HOUR + dt.timedelta(hours=1), [40.0])
+        self.add_pings(RECENT, [11.0])
+        self.compact()
+        rollups = whyfi_store.rollups_for_window(self.conn, None)
+        item = summarize_whyfi.summarize_rollups(rollups)[("ping", "1.1.1.1")]
+        self.assertEqual((item["hours"], item["samples"], item["failures"], item["anomalies"]), (2, 4, 1, 1))
+        self.assertAlmostEqual(item["avg"], (10 + 20 + 40) / 3)
+        self.assertEqual(item["max"], 40.0)
+        raw = summarize_whyfi.read_rows(self.conn, None)
+        self.assertEqual(len(raw), 1)  # clamped: the kept failure isn't mixed into raw stats
 
 
 class CliTests(CompactTestCase):
